@@ -3,6 +3,10 @@ Module.register("MMM-RTSPtoWeb", {
     pc: null,
     stream: null,
     connectTimeout: null,
+    reconnectTimeout: null,
+    pingInterval: null,
+    attempt: 0,
+    failures: 0,
 
     suspended: false,
     suspendedForUserPresence: false,
@@ -24,19 +28,12 @@ Module.register("MMM-RTSPtoWeb", {
 
     suspend: function () {
         this.suspended = true;
-        if (this.stream) {
-            this.stream.getTracks().forEach(track => {
-                track.stop();
-            });
-            this.pc.close();
-            this.pc = null;
-            this.video.srcObject = null;
-            this.stream = null;
-        }
+        this.closeConnection();
     },
 
     resume: function () {
         this.suspended = false;
+        this.failures = 0;
         this.initializeRTCPeerConnection();
         this.updateDom();
     },
@@ -91,50 +88,114 @@ Module.register("MMM-RTSPtoWeb", {
         }
     },
 
-    socketNotificationReceived: function (notification, payload) {
-        if (notification === `ANSWER_${this.identifier}`) {
-            console.log(`${this.name} received answer for ${this.identifier}`);
-            try {
-                this.pc.setRemoteDescription(
-                new RTCSessionDescription({ type: 'answer', sdp: atob(payload) })
-                )
-            } catch (e) {
-                console.warn(e)
-            }
-            return;
+    socketNotificationReceived: async function (notification, payload) {
+        // The attempt number is part of the identifier, so an answer can never
+        // be applied to a different connection than the one that asked for it.
+        if (!this.pc || notification !== `ANSWER_${this.offerIdentifier()}`) { return; }
+        console.log(`${this.name} received answer for ${this.identifier}`);
+        const pc = this.pc;
+        try {
+            await pc.setRemoteDescription({ type: "answer", sdp: atob(payload) });
+        } catch (e) {
+            // Also reached when the server replied with an error instead of an SDP
+            console.warn(e);
+            this.scheduleReconnect(pc, "invalid answer");
         }
     },
 
+    offerIdentifier: function () {
+        return `${this.identifier}_${this.attempt}`;
+    },
+
+    // Releases the current connection, if any. Handlers are detached first, so
+    // closing a connection on purpose never triggers a reconnect.
+    closeConnection: function () {
+        clearTimeout(this.reconnectTimeout);
+        clearTimeout(this.connectTimeout);
+        clearInterval(this.pingInterval);
+        const pc = this.pc;
+        this.pc = null;
+        if (pc) {
+            pc.onconnectionstatechange = null;
+            pc.ontrack = null;
+            pc.onnegotiationneeded = null;
+            pc.close();
+        }
+        if (this.stream) {
+            this.stream.getTracks().forEach(track => track.stop());
+            this.stream = null;
+        }
+        if (this.video) {
+            this.video.srcObject = null;
+        }
+    },
+
+    // Reconnects only if no video data arrives for 5 seconds.
+    reconnectIfStalled: async function (pc) {
+        const bytesReceived = async () => {
+            let bytes = 0;
+            (await pc.getStats()).forEach(report => {
+                if (report.type === "inbound-rtp") { bytes += report.bytesReceived; }
+            });
+            return bytes;
+        };
+        const before = await bytesReceived();
+        await new Promise(resolve => setTimeout(resolve, 5000));
+        if (pc === this.pc && await bytesReceived() === before) {
+            this.scheduleReconnect(pc, "no video data");
+        }
+    },
+
+    // Replaces a broken connection by a single new one, after a growing delay.
+    scheduleReconnect: function (pc, reason) {
+        if (pc !== this.pc || this.suspended) { return; }  // Outdated connection or hidden module
+        this.closeConnection();
+        const delay = Math.min(2000 * 2 ** this.failures, 30000);
+        this.failures++;
+        console.log(`${this.name} ${this.identifier}: ${reason}, reconnecting in ${delay / 1000}s`);
+        this.reconnectTimeout = setTimeout(() => this.initializeRTCPeerConnection(), delay);
+    },
+
     async initializeRTCPeerConnection() {
+        this.closeConnection();
+        if (this.suspended) { return; }
         console.log(`${this.name} initializing connection for ${this.identifier}`);
 
-        this.stream = new MediaStream();
-        this.pc = new RTCPeerConnection({
+        this.attempt++;
+        const stream = this.stream = new MediaStream();
+        const pc = this.pc = new RTCPeerConnection({
             iceServers: [
                 {
                     urls: ["stun:stun.l.google.com:19302"],
                 },
             ],
-            sdpSemantics: 'unified-plan'
         });
+        if (this.video) {
+            this.video.srcObject = stream;
+        }
 
-        this.pc.onconnectionstatechange = () => {
-            if (this.pc.connectionState === "failed") {
-                console.log(`${this.name} connection in failed state, restarting`);
-                this.pc.close();
-                this.video.srcObject = null;
-                this.initializeRTCPeerConnection();
+        // Covers a server that is down or does not answer
+        this.connectTimeout = setTimeout(() => this.scheduleReconnect(pc, "connection timed out"), 20000);
+
+        pc.onconnectionstatechange = () => {
+            if (pc.connectionState === "connected") {
+                clearTimeout(this.connectTimeout);
+                this.failures = 0;
+            } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+                this.scheduleReconnect(pc, `connection ${pc.connectionState}`);
             }
         };
 
-        this.pc.ontrack = (event) => {
-            this.stream.addTrack(event.track);
+        pc.ontrack = (event) => {
+            stream.addTrack(event.track);
         };
 
-        const pingChannel = this.pc.createDataChannel("ping");
-        let intervalId;
+        // RTSPtoWeb v2 uses the pings to detect clients that are gone. v3 ignores
+        // the channel, so it can close while the video keeps playing.
+        const pingChannel = pc.createDataChannel("ping");
         pingChannel.onopen = () => {
-            intervalId = setInterval(() => {
+            if (pc !== this.pc) { return; }
+            this.pingInterval = setInterval(() => {
                 try {
                     pingChannel.send("ping");
                 } catch (e) {
@@ -143,18 +204,22 @@ Module.register("MMM-RTSPtoWeb", {
             }, 1000);
         };
         pingChannel.onclose = () => {
-            clearInterval(intervalId);
-            if (this.suspended) { return; }  // Closed due to module being hidden
-            console.log(`${this.name} ping channel closed; restarting...`);
-            this.initializeRTCPeerConnection();
+            if (pc !== this.pc) { return; }
+            clearInterval(this.pingInterval);
+            this.reconnectIfStalled(pc);
         };
 
-        this.pc.addTransceiver("video", { direction: "recvonly" });
-        this.pc.onnegotiationneeded = async () => {
-            const offer = await this.pc.createOffer();
-            await this.pc.setLocalDescription(offer);
-
-            this.sendSocketNotification("OFFER", { url: this.config.url, sdp: btoa(this.pc.localDescription.sdp), identifier: this.identifier })
-          }
+        pc.onnegotiationneeded = async () => {
+            try {
+                await pc.setLocalDescription(await pc.createOffer());
+            } catch (e) {
+                console.warn(e);
+                this.scheduleReconnect(pc, "creating the offer failed");
+                return;
+            }
+            if (pc !== this.pc) { return; }
+            this.sendSocketNotification("OFFER", { url: this.config.url, sdp: btoa(pc.localDescription.sdp), identifier: this.offerIdentifier() });
+        };
+        pc.addTransceiver("video", { direction: "recvonly" });
     },
 });
